@@ -1,10 +1,3 @@
-"""One isolated local video probe / bounded speech slice per process.
-
-The only source is an inherited read-only descriptor, not a browser path.
-Network protocols, external MOV tracks and subtitle/data decoders are disabled.
-The local speech model directory is operator-owned and loaded offline.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -13,16 +6,56 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 from learning_os.hoj.video_text import MAX_VIDEO_MS, VideoText
 
+CHAR_HALLUCINATION_RE = re.compile(r"([^\d\s])\1{5,}")
+DELIM_LOOP_RE = re.compile(r"(.{2,40}?)(?:[，,、；;.\s]+\1){2,}")
+CONTIG_LOOP_RE = re.compile(r"([^0-9]{3,40}?)\1{2,}")
+EDGE_PUNCT_RE = re.compile(r"^[，,、；;.\s]+|[，,、；;.\s]+$")
+
+
+def clean_asr_segment(text: str) -> str:
+    if not text:
+        return ""
+    original = text.strip()
+    if not original:
+        return ""
+    changed = False
+    cleaned = CHAR_HALLUCINATION_RE.sub("", original)
+    if cleaned != original:
+        changed = True
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    for pattern in (DELIM_LOOP_RE, CONTIG_LOOP_RE):
+        base_len = len(cleaned)
+        removed = 0
+        def _collapse(match: re.Match) -> str:
+            nonlocal removed
+            unit = match.group(1).strip()
+            if unit.isdigit():
+                return match.group(0)
+            span = match.group(0)
+            removed += len(span) - len(unit)
+            return unit
+        candidate = pattern.sub(_collapse, cleaned)
+        if removed > 0:
+            changed = True
+            if base_len > 0 and removed / base_len >= 0.6:
+                return ""
+            cleaned = candidate.strip()
+            if not cleaned:
+                return ""
+    if changed:
+        cleaned = re.sub(r"\s{2,}", " ", EDGE_PUNCT_RE.sub("", cleaned)).strip()
+    return cleaned
+
 ENGINE = "faster-whisper-cpu-int8-v1"
-# Recognition vocabulary, never appended to an excerpt or treated as evidence.
-# General terms from HOJ's fixed XCPC outline; no question answers, per-user
-# data, or fixture/reference sentences are passed to the speech model.
-DOMAIN_TERMS = ("前缀和, 前缀数组, 差分, 二分, 双指针, 排序, 贪心, 递归, 分治, 动态规划, "
+DECODER_HOTWORDS = ("前缀和, 前缀数组, 差分, 二分, 双指针, 排序, 贪心, 递归, 分治, 动态规划, "
                 "图论, 最短路径, 最小生成树, 拓扑排序, 树状数组, 线段树, 并查集, "
                 "深度优先搜索, 广度优先搜索, 字符串, 哈希, 模运算, 常数时间, 时间复杂度, "
                 "prefix sum, binary search, dynamic programming, Dijkstra, Bellman-Ford, "
@@ -125,9 +158,15 @@ def transcribe(fd: int, request: dict, metadata: dict) -> dict:
         model = WhisperModel(request["modelPath"], device="cpu", compute_type="int8", cpu_threads=2,
                              num_workers=1, local_files_only=True)
         segments, info = model.transcribe(audio, language=None if request["language"] == "auto" else request["language"],
-                                          beam_size=5, temperature=0, condition_on_previous_text=False,
+                                          beam_size=5, temperature=(0.0, 0.2, 0.4),
+                                          compression_ratio_threshold=2.2,
+                                          log_prob_threshold=-1.0,
+                                          no_speech_threshold=0.6,
+                                          repetition_penalty=1.15,
+                                          no_repeat_ngram_size=4,
+                                          condition_on_previous_text=False,
                                           vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
-                                          hotwords=DOMAIN_TERMS,
+                                          hotwords=DECODER_HOTWORDS,
                                           word_timestamps=False)
         language = info.language
         count, previous = 0, start
@@ -135,7 +174,7 @@ def transcribe(fd: int, request: dict, metadata: dict) -> dict:
             if not math.isfinite(segment.start) or not math.isfinite(segment.end):
                 raise VideoFailure("VIDEO_ASR_FAILED")
             left, right = max(start,start+round(segment.start*1000)), min(end,start+round(segment.end*1000))
-            text = segment.text.strip()
+            text = clean_asr_segment(segment.text.strip())
             if not text:
                 continue
             if left < previous or right <= left:
