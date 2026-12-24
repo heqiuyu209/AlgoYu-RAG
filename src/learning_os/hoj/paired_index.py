@@ -3,8 +3,9 @@ import uuid
 
 from qdrant_client import models
 
+from learning_os.hoj.progress import report
 from learning_os.hoj.auth import check_deadline
-from learning_os.hoj.contracts import ServiceError
+from learning_os.hoj.contracts import DOC_ID_PATTERN, ServiceError
 from learning_os.hoj.dual_index import DualKnowledgeIndex
 from learning_os.hoj.index import digest
 from learning_os.hoj.runtime import locked
@@ -21,7 +22,7 @@ class PairedKnowledgeIndex(DualKnowledgeIndex):
     def ingest(self, request, deadline):
         if digest(request.content) != request.contentHash:
             raise ServiceError(400, 'CONTENT_HASH_MISMATCH')
-        input_hash = digest(request.model_dump_json())
+        input_hash = digest(request.immutable_identity_json())
         # Both views share one non-reentrant lane. Public ingest would acquire
         # it again; only the internal lane-owned helper is called here.
         with locked(self.ingest_lock, deadline):
@@ -98,25 +99,38 @@ class PairedKnowledgeIndex(DualKnowledgeIndex):
                 check()
             values = dict(zip(missing, encoded, strict=True))
             vectors.extend(reused[i] if i in reused else values[i] for i in range(start, stop))
+            report("CONTEXT", stop, len(texts))
         return vectors
 
     def delete(self, ref, deadline):
-        # No ingest lane: revocation must finish while a model batch is blocked.
         with locked(self.lock, deadline):
             for index in (self, self.context):
                 row = index.row(ref)
                 if row and row[0] != ref.contentHash:
                     raise ServiceError(409, 'VERSION_IMMUTABLE')
-            # Separate durable databases cannot commit atomically. Raw is first;
-            # even if context revocation fails, raw already denies visibility.
-            for index in (self, self.context):
-                check_deadline(deadline)
-                index._revoke_in_lock(ref)
-            # A cleanup failure leaves both tombstones durable. Retrying the
-            # same DELETE safely completes any remaining physical cleanup.
+            check_deadline(deadline)
+            self._revoke_in_lock(ref)
+            check_deadline(deadline)
+            self.context._revoke_in_lock(ref)
             for index in (self, self.context):
                 check_deadline(deadline)
                 self.client.delete(index.collection,
                     points_selector=models.FilterSelector(filter=index.scope([ref])), wait=True)
             check_deadline(deadline)
             return {'documentId': ref.documentId, 'version': ref.version, 'state': 'DELETED'}
+
+    def update_document_status(self, doc_id, status, deadline):
+        if not DOC_ID_PATTERN.fullmatch(doc_id or ''):
+            raise ServiceError(400, 'INVALID_CONTRACT')
+        with locked(self.lock, deadline):
+            for index in (self, self.context):
+                check_deadline(deadline)
+                index._apply_document_status_in_lock(doc_id, status, deadline)
+            check_deadline(deadline)
+            return {
+                'documentId': doc_id,
+                'visibility': status.visibility,
+                'docState': status.docState,
+                'activeVersion': status.activeVersion if status.docState == 'ACTIVE' else None,
+                'updated': True,
+            }

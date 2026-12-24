@@ -36,6 +36,8 @@ class DualKnowledgeIndex(KnowledgeIndex):
         self.context = context
 
     def retrieve(self, request, deadline, *, observer=None):
+        if request.allowedVersions is None:
+            return self._retrieve_by_scope(request, deadline, observer=observer)
         with locked(self.lock, deadline):
             if len({ref.key() for ref in request.allowedVersions}) != len(request.allowedVersions):
                 raise ServiceError(400, 'DUPLICATE_VERSION')
@@ -50,16 +52,20 @@ class DualKnowledgeIndex(KnowledgeIndex):
             self._recheck(ready)
             expected = {(ref.documentId, ref.version, ref.contentHash) for ref in ready}
             limit = min(100, max(20, request.topK * 4))
-            semantic = self.client.query_points(self.collection, query=vector, query_filter=self.scope(ready),
+            query_filter = self._build_query_filter(request, ready)
+            semantic = self.client.query_points(self.collection, query=vector, query_filter=query_filter,
                 limit=limit, with_payload=True, with_vectors=False).points
             scores = {str(point.id): point.score for point in semantic}
             points = self._complete_code_reference(semantic[:request.topK], request, ready, vector, scores, deadline)
+            if request.excludeChunkTypes or request.difficultyTiers or request.topicTags or request.canonicalTopicIds:
+                points = [p for p in points if (p.payload or {}).get('chunk_type') not in set(request.excludeChunkTypes or ())]
             self._validate_points(points + semantic, expected, scores)
             context_ready = self.context._ready(ready)
             context_hits, context_scores = [], {}
             if context_ready:
+                context_filter = self.context._build_query_filter(request, context_ready)
                 context_points = self.client.query_points(self.context.collection, query=vector,
-                    query_filter=self.context.scope(context_ready), limit=limit,
+                    query_filter=context_filter, limit=limit,
                     with_payload=True, with_vectors=False).points
                 context_scores = {str(point.id): point.score for point in context_points}
                 self.context._validate_points(context_points,
@@ -82,9 +88,48 @@ class DualKnowledgeIndex(KnowledgeIndex):
             self._recheck(ready)
             self.context._recheck(context_ready)
             self._validate_points(points, expected, scores)
-            items = [{key: p.payload[key] for key in ('documentId', 'version', 'contentHash', 'chunkId',
-                      'chunkHash', 'chunkIndex', 'title', 'excerpt', 'headingPath')}
-                     | {'score': scores[str(p.id)]} for p in points]
+            items = self._to_response_items(points, scores)
+        if observer is not None:
+            observer(trace)
+        return {'items': items}
+
+    def _retrieve_by_scope(self, request, deadline, *, observer=None):
+        if request.documentIds is not None and not request.documentIds:
+            check_deadline(deadline)
+            return {'items': []}
+        vector = self.inference.run(lambda: self.embedder.embed_query(request.query), deadline, query=True)
+        if not self.valid_vector(vector):
+            raise ServiceError(503, 'INVALID_EMBEDDING')
+        with locked(self.lock, deadline):
+            limit = min(100, max(20, request.topK * 4))
+            query_filter = self._build_query_filter(request, None)
+            raw_points = self.client.query_points(self.collection, query=vector, query_filter=query_filter,
+                limit=limit, with_payload=True, with_vectors=False).points
+            scores = {str(point.id): point.score for point in raw_points}
+            semantic = self._filter_scoped_points(raw_points, request, scores)
+            points = semantic[:request.topK]
+            context_filter = self.context._build_query_filter(request, None)
+            raw_context = self.client.query_points(self.context.collection, query=vector,
+                query_filter=context_filter, limit=limit,
+                with_payload=True, with_vectors=False).points
+            context_scores = {str(point.id): point.score for point in raw_context}
+            context_valid = self.context._filter_scoped_points(raw_context, request, context_scores)
+            canonical = self._keyword_points(semantic + points, [str(p.id) for p in context_valid], vector, scores)
+            context_hits = []
+            for point in context_valid:
+                raw = canonical.get(str(point.id))
+                if raw is None or raw.payload != point.payload:
+                    raise ServiceError(502, 'INVALID_INDEX_RESULT')
+                context_hits.append(raw)
+        trace = dict(rawPool=[self._hit(p, scores) for p in semantic],
+                     contextPool=[dict(self._hit(p, scores), contextCosine=context_scores[str(p.id)]) for p in context_hits],
+                     auxiliaryVersions=len(context_hits), jointActivePairs=0, jointFallback=False)
+        if points:
+            points = self._joint_select(points, semantic, context_hits, request, scores, deadline, trace)
+        with locked(self.lock, deadline):
+            check_deadline(deadline)
+            final_points = self._filter_scoped_points(points, request, scores)
+            items = self._to_response_items(final_points[:request.topK], scores)
         if observer is not None:
             observer(trace)
         return {'items': items}

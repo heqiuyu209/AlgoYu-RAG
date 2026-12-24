@@ -1,3 +1,5 @@
+import io
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock,patch
 import sys
@@ -5,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-from learning_os.hoj.video_worker import transcribe, clean_asr_segment, DECODER_HOTWORDS, VideoFailure
+from learning_os.hoj.video_worker import transcribe, run_resident, clean_asr_segment, DECODER_HOTWORDS, VideoFailure
 
 
 def request():
@@ -57,3 +59,41 @@ def test_nonfinite_or_overlapping_model_clocks_cannot_produce_partial_success(mo
         with patch('learning_os.hoj.video_worker.decode',return_value=np.array([.2],dtype=np.float32)):
             with pytest.raises(VideoFailure) as error:transcribe(17,request(),dict(durationMs=80000))
         assert error.value.code=='VIDEO_ASR_FAILED'
+
+
+def test_resident_worker_loads_whisper_model_once_across_slices(monkeypatch):
+    model = MagicMock()
+    model.transcribe.side_effect = [
+        ([SimpleNamespace(start=1.0, end=2.0, text='第一段 前缀和')], SimpleNamespace(language='zh')),
+        ([SimpleNamespace(start=0.5, end=2.5, text='远远远远远远远远远远 第二段 差分')], SimpleNamespace(language='zh')),
+    ]
+    factory = MagicMock(return_value=model)
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=factory))
+    messages = [
+        {'action': 'init', 'sourceFd': 17, 'assetId': 'a'*32, 'sourceHash': 'b'*64, 'byteLength': 200,
+         'modelPath': '/local-model', 'modelHash': 'c'*64},
+        {'action': 'transcribe', 'startMs': 0, 'endMs': 30000, 'language': 'zh'},
+        {'action': 'transcribe', 'startMs': 30000, 'endMs': 60000, 'language': 'zh'},
+        {'action': 'transcribe', 'startMs': 60000, 'endMs': 85000, 'language': 'zh'},
+        {'action': 'close'},
+    ]
+    stdin = io.BytesIO(b''.join((json.dumps(m) + '\n').encode('utf-8') for m in messages))
+    stdout = io.BytesIO()
+    with patch('learning_os.hoj.video_worker.probe', return_value={'durationMs': 85000}), \
+         patch('learning_os.hoj.video_worker.decode', side_effect=[
+             np.zeros(16000, dtype=np.float32),
+             np.array([0.2, 0.3], dtype=np.float32),
+             np.array([0.1, 0.2], dtype=np.float32),
+         ]) as decode_mock:
+        run_resident(stdin=stdin, stdout=stdout)
+    lines = [json.loads(line) for line in stdout.getvalue().decode('utf-8').splitlines()]
+    assert lines[0] == {'ready': True, 'durationMs': 85000}
+    assert lines[1]['segments'] == [] and lines[1]['language'] == 'und'
+    assert lines[2]['segments'] == [{'startMs': 31000, 'endMs': 32000, 'text': '第一段 前缀和'}]
+    assert lines[3]['segments'] == [{'startMs': 60500, 'endMs': 62500, 'text': '第二段 差分'}]
+    assert len(lines) == 4
+    assert factory.call_count == 1
+    assert decode_mock.call_count == 3
+    assert model.transcribe.call_count == 2
+    assert model.transcribe.call_args.kwargs['hotwords'] == DECODER_HOTWORDS
+    assert model.transcribe.call_args.kwargs['vad_filter'] is True

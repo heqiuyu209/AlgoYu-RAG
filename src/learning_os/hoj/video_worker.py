@@ -147,16 +147,21 @@ def decode(fd: int, metadata: dict, start: int, end: int):
     return np.frombuffer(result.stdout, dtype="<i2").astype(np.float32)/32768
 
 
-def transcribe(fd: int, request: dict, metadata: dict) -> dict:
+def load_model(model_path: str):
+    from faster_whisper import WhisperModel
+    return WhisperModel(model_path, device="cpu", compute_type="int8", cpu_threads=2,
+                        num_workers=1, local_files_only=True)
+
+
+def _transcribe_with_model(fd: int, request: dict, metadata: dict, model=None) -> tuple[dict, object]:
     start, end = request["startMs"], request["endMs"]
     if end > metadata["durationMs"]:
         raise VideoFailure("VIDEO_INVALID_SLICE")
     audio = decode(fd, metadata, start, end)
     language, speech = "und", []
     if audio.size and bool((audio != 0).any()):
-        from faster_whisper import WhisperModel
-        model = WhisperModel(request["modelPath"], device="cpu", compute_type="int8", cpu_threads=2,
-                             num_workers=1, local_files_only=True)
+        if model is None:
+            model = load_model(request["modelPath"])
         segments, info = model.transcribe(audio, language=None if request["language"] == "auto" else request["language"],
                                           beam_size=5, temperature=(0.0, 0.2, 0.4),
                                           compression_ratio_threshold=2.2,
@@ -189,20 +194,80 @@ def transcribe(fd: int, request: dict, metadata: dict) -> dict:
             VideoText.parse(json.dumps({"schema":1,"durationMs":metadata["durationMs"],"segments":speech},ensure_ascii=False))
         except ValueError:
             raise VideoFailure("VIDEO_ASR_FAILED") from None
-    return {"startMs":start,"endMs":end,"durationMs":metadata["durationMs"],"language":language,
-            "segments":speech,"engine":ENGINE,"modelHash":request["modelHash"]}
+    return ({"startMs":start,"endMs":end,"durationMs":metadata["durationMs"],"language":language,
+             "segments":speech,"engine":ENGINE,"modelHash":request["modelHash"]}, model)
+
+
+def transcribe(fd: int, request: dict, metadata: dict, model=None) -> dict:
+    result, _ = _transcribe_with_model(fd, request, metadata, model=model)
+    return result
+
+
+def _write_json_line(stream, payload: dict) -> None:
+    stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+    stream.flush()
+
+
+def run_resident(stdin=None, stdout=None):
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    try:
+        init_raw = stdin.readline(4096)
+        if not init_raw:
+            return
+        init_req = json.loads(init_raw)
+        if not isinstance(init_req, dict) or init_req.get("action") != "init":
+            raise VideoFailure("VIDEO_INVALID")
+        fd = init_req["sourceFd"]
+        identity = {name: init_req[name] for name in ("assetId", "sourceHash", "byteLength")}
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            metadata = probe(fd)
+        _write_json_line(stdout, {"ready": True, "durationMs": metadata["durationMs"]})
+        cached_model = None
+        while True:
+            line = stdin.readline(4096)
+            if not line:
+                break
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise VideoFailure("VIDEO_INVALID")
+            action = req.get("action")
+            if action == "close":
+                break
+            if action != "transcribe":
+                raise VideoFailure("VIDEO_INVALID")
+            slice_req = dict(req)
+            slice_req["modelPath"] = init_req["modelPath"]
+            slice_req["modelHash"] = init_req["modelHash"]
+            with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                result, cached_model = _transcribe_with_model(fd, slice_req, metadata, model=cached_model)
+            result.update(identity)
+            _write_json_line(stdout, result)
+    except VideoFailure as error:
+        _write_json_line(stdout, {"code": error.code})
+    except (ImportError, FileNotFoundError):
+        _write_json_line(stdout, {"code": "VIDEO_RUNTIME_UNAVAILABLE"})
+    except MemoryError:
+        _write_json_line(stdout, {"code": "VIDEO_RESOURCE_LIMIT"})
+    except Exception:
+        _write_json_line(stdout, {"code": "VIDEO_ASR_FAILED"})
 
 
 def main():
     if not sys.platform.startswith("linux"):
         sys.stdout.write('{"code":"VIDEO_RUNTIME_UNAVAILABLE"}')
         return
+    resident = "--resident" in sys.argv[1:]
     import resource
     resource.setrlimit(resource.RLIMIT_AS,(3*1024**3,3*1024**3))
-    resource.setrlimit(resource.RLIMIT_CPU,(90,90))
+    if not resident:
+        resource.setrlimit(resource.RLIMIT_CPU,(90,90))
     resource.setrlimit(resource.RLIMIT_FSIZE,(8*1024**2,8*1024**2))
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     logging.disable(logging.CRITICAL)
+    if resident:
+        run_resident()
+        return
     try:
         request = json.loads(sys.stdin.buffer.read(4096))
         fd = request["sourceFd"]
