@@ -175,7 +175,7 @@ def test_classifier_cannot_publish_after_deadline(indexed, monkeypatch, past_bou
 
 @pytest.mark.parametrize('length', [512, 513])
 @pytest.mark.parametrize('active', [False, True])
-def test_full_pair_boundary_no_truncation_and_shared_owner(length, active):
+def test_full_pair_boundary_truncation_and_shared_owner(length, active):
     import torch
     reranker = PassageReranker.__new__(PassageReranker)
     gate = InferenceGate()
@@ -183,7 +183,7 @@ def test_full_pair_boundary_no_truncation_and_shared_owner(length, active):
     class Tokenizer:
         def __call__(self, query, text, **kwargs):
             assert gate._owner_thread is not None
-            assert kwargs['truncation'] is False
+            assert kwargs['truncation'] == 'only_second' and kwargs['max_length'] == 512
             return {'input_ids': list(range(length if text == 'Complete excerpt' else 10))}
         def pad(self, values, **kwargs):
             return {'input_ids': torch.ones((len(values), length), dtype=torch.long)}

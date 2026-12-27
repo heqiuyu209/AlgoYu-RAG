@@ -11,10 +11,11 @@ import sys
 
 from learning_os.hoj.auth import check_deadline, now_ms
 from learning_os.hoj.contracts import ServiceError
-from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_JSON_BYTES, NATIVE_PDF_PARSERS, split_pdf_pages
+from learning_os.hoj.pdf_layout import validate_layout
+from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_JSON_BYTES, NATIVE_PDF_PARSERS, PDF_NATIVE_SECONDS, PDF_OCR_SECONDS, split_pdf_pages
 
 PDF_FAILURES = {"PDF_INVALID", "PDF_ENCRYPTED", "PDF_TOO_MANY_PAGES", "PDF_CONTENT_STREAM_TOO_LARGE",
-                "PDF_UNSUPPORTED_TEXT", "PDF_TOO_MUCH_TEXT", "PDF_NO_TEXT", "PDF_RESOURCE_LIMIT", "PDF_OCR_FAILED"}
+                "PDF_UNSUPPORTED_TEXT", "PDF_TOO_MUCH_TEXT", "PDF_NO_TEXT", "PDF_RESOURCE_LIMIT", "PDF_PARSE_TIMEOUT", "PDF_OCR_FAILED"}
 
 
 def extract_pdf(data: bytes, deadline: int, *, ocr: bool = False) -> dict:
@@ -25,7 +26,7 @@ def extract_pdf(data: bytes, deadline: int, *, ocr: bool = False) -> dict:
     # the child. PYTHONPATH is operator-owned (also used by isolated tests).
     env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP", "PYTHONPATH"}}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
-    timeout = max(0.001, min(85.0 if ocr else 25.0, (deadline - now_ms()) / 1000))
+    timeout = max(0.001, min((PDF_OCR_SECONDS if ocr else PDF_NATIVE_SECONDS) + 5, (deadline - now_ms()) / 1000))
     grouped = ocr and sys.platform.startswith("linux")
     def kill(child):
         if grouped:
@@ -46,7 +47,7 @@ def extract_pdf(data: bytes, deadline: int, *, ocr: bool = False) -> dict:
         except subprocess.TimeoutExpired:
             kill(child)
             child.communicate()
-            raise ServiceError(400, "PDF_RESOURCE_LIMIT") from None
+            raise ServiceError(400, "PDF_PARSE_TIMEOUT") from None
     finally:
         if child.poll() is None:
             kill(child)
@@ -68,7 +69,7 @@ def extract_pdf(data: bytes, deadline: int, *, ocr: bool = False) -> dict:
             raise ServiceError(503, result["code"])
         if isinstance(result, dict) and set(result) == {"code"} and result["code"] in PDF_FAILURES:
             raise ServiceError(400, result["code"])
-        if (not isinstance(result, dict) or set(result) != {"sourceHash", "pages", "content", "emptyPages", "parser"}
+        if (not isinstance(result, dict) or (set(result) - {"layout"}) != {"sourceHash", "pages", "content", "emptyPages", "parser"}
                 or result["sourceHash"] != hashlib.sha256(data).hexdigest()
                 or result["parser"] not in ({"pdfium-tesseract-chi_sim-eng-v1"} if ocr else NATIVE_PDF_PARSERS)
                 or type(result["pages"]) is not int or not isinstance(result["content"], str)):
@@ -77,6 +78,8 @@ def extract_pdf(data: bytes, deadline: int, *, ocr: bool = False) -> dict:
         if (not isinstance(result["emptyPages"], list) or any(type(p) is not int for p in result["emptyPages"])
                 or result["pages"] != len(pages) or result["emptyPages"] != [i for i, text in enumerate(pages, 1) if not text.strip()]):
             raise ValueError()
+        if "layout" in result:
+            validate_layout(result["layout"], len(pages), result["emptyPages"])
         return result
     except ServiceError:
         raise

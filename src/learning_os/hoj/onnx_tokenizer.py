@@ -63,10 +63,12 @@ class PinnedOnnxTokenizer:
             self.backend.no_padding()
             self.backend.no_truncation()
             if self.kind == 'ce':
-                if (not isinstance(text, str) or not isinstance(text_pair, str)
-                        or kwargs != dict(truncation=False, add_special_tokens=True)):
+                truncated = kwargs == dict(truncation='only_second', max_length=self.model_max_length, add_special_tokens=True)
+                untruncated = kwargs == dict(truncation=False, add_special_tokens=True)
+                if not isinstance(text, str) or not isinstance(text_pair, str) or not (truncated or untruncated):
                     raise ValueError('Unsupported ONNX pair tokenizer call')
-                # The fixed HF wrapper treats an empty second string as single.
+                if truncated:
+                    self.backend.enable_truncation(max_length=self.model_max_length, strategy='only_second', direction='right')
                 value = self.backend.encode(text, text_pair if text_pair else None, add_special_tokens=True)
                 return dict(input_ids=value.ids, attention_mask=value.attention_mask)
             if (not isinstance(text, list) or any(not isinstance(value, str) for value in text)

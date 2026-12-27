@@ -14,7 +14,8 @@ import logging
 import os
 import sys
 
-from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_CHARACTERS, MAX_PDF_PAGES, PDF_PAGE_SEPARATOR
+from learning_os.hoj.pdf_layout import LayoutTextLimit, analyze_pdf
+from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_CHARACTERS, MAX_PDF_PAGES, PDF_NATIVE_SECONDS, PDF_PAGE_SEPARATOR
 
 
 class PdfFailure(Exception):
@@ -33,7 +34,7 @@ def clean_text(text: str) -> str:
     return text
 
 
-def receipt(data: bytes, pages: list[str], parser: str) -> dict:
+def receipt(data: bytes, pages: list[str], parser: str, layout: dict) -> dict:
     content = PDF_PAGE_SEPARATOR.join(pages)
     if len(content) > MAX_PDF_CHARACTERS:
         raise PdfFailure("PDF_TOO_MUCH_TEXT")
@@ -41,28 +42,20 @@ def receipt(data: bytes, pages: list[str], parser: str) -> dict:
     if len(empty) == len(pages):
         raise PdfFailure("PDF_NO_TEXT")
     return {"sourceHash": hashlib.sha256(data).hexdigest(), "pages": len(pages),
-            "content": content, "emptyPages": empty, "parser": parser}
+            "content": content, "emptyPages": empty, "parser": parser, **({"layout": layout} if any(layout.values()) else {})}
 
 
 def mupdf_text(data: bytes, expected_pages: int) -> dict:
-    # Reuse the original RAG project's local extractor. This is text extraction, not
-    # OCR, and never drops/replaces undecodable glyphs to force a success.
-    import pymupdf
-    document = pymupdf.open(stream=data, filetype="pdf")
-    pages, total = [], 0
-    try:
-        if len(document) != expected_pages:
-            raise PdfFailure("PDF_INVALID")
-        for number in range(expected_pages):
-            page = document[number]
-            text = clean_text(page.get_text("text", sort=False))
-            total += len(text) + (len(PDF_PAGE_SEPARATOR) if pages else 0)
-            if total > MAX_PDF_CHARACTERS:
-                raise PdfFailure("PDF_TOO_MUCH_TEXT")
-            pages.append(text)
-    finally:
-        document.close()
-    return receipt(data, pages, "pymupdf-text-v1")
+    pages, margins, layout = analyze_pdf(data, expected_pages)
+    return layout_receipt(data, pages, "pymupdf-text-v1", margins, layout)
+
+
+def layout_receipt(data, pages, parser, margins, layout):
+    contents_pages = set(layout["tocPages"])
+    cleaned = ["" if i in contents_pages else
+               clean_text("\n".join(line for line in text.split("\n") if line.strip() not in omitted))
+               for i, (text, omitted) in enumerate(zip(pages, margins, strict=True), 1)]
+    return receipt(data, cleaned, parser, layout)
 
 
 def parse(data: bytes) -> dict:
@@ -96,16 +89,17 @@ def parse(data: bytes) -> dict:
             if total > MAX_PDF_CHARACTERS:
                 raise PdfFailure("PDF_TOO_MUCH_TEXT")
             pages.append(text)
-        if not fallback:
-            return receipt(data, pages, "pypdf-6.21.1")
-    return mupdf_text(data, count)
+    if fallback:
+        return mupdf_text(data, count)
+    _, margins, layout = analyze_pdf(data, count)
+    return layout_receipt(data, pages, "pypdf-6.21.1", margins, layout)
 
 
 def main():
     if sys.platform.startswith("linux"):
         import resource
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+        resource.setrlimit(resource.RLIMIT_AS, (896 * 1024 * 1024, 896 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_CPU, (PDF_NATIVE_SECONDS, PDF_NATIVE_SECONDS))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     logging.disable(logging.CRITICAL)
     result = None
@@ -114,6 +108,8 @@ def main():
         # Parser diagnostics must not reveal input fragments/metadata to logs.
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             result = parse(data)
+    except LayoutTextLimit:
+        result = {"code": "PDF_TOO_MUCH_TEXT"}
     except PdfFailure as error:
         result = {"code": error.code}
     except ImportError:

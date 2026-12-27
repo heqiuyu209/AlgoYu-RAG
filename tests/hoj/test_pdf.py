@@ -13,7 +13,7 @@ from learning_os.hoj.auth import now_ms
 from learning_os.hoj.contracts import Ingest, Retrieve, ServiceError, VersionRef
 from learning_os.hoj.index import KnowledgeIndex, digest
 from learning_os.hoj.pdf_extract import extract_pdf
-from learning_os.hoj.pdf_text import MAX_PDF_BYTES, PDF_PAGE_SEPARATOR
+from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_PAGES, PDF_PAGE_SEPARATOR
 from learning_os.hoj.pdf_worker import parse, PdfFailure
 from learning_os.hoj.pdf_ocr_worker import parse as parse_ocr, image_size, OCR_PARSER
 
@@ -48,7 +48,7 @@ def test_real_pdf_worker_preserves_original_hash_and_physical_page_numbers():
 
 @pytest.mark.parametrize("data,code", [(b"not-a-pdf", "PDF_INVALID"), (pdf_bytes(("", "")), "PDF_NO_TEXT"),
                                       (pdf_bytes(encrypted=True), "PDF_ENCRYPTED"),
-                                      (pdf_bytes(tuple("" for _ in range(201))), "PDF_TOO_MANY_PAGES")])
+                                      (pdf_bytes(tuple("" for _ in range(MAX_PDF_PAGES + 1))), "PDF_TOO_MANY_PAGES")])
 def test_rejected_sources_return_fixed_codes_without_text_or_password(data, code):
     with pytest.raises(ServiceError) as error:
         extract_pdf(data, now_ms() + 60000)
@@ -75,7 +75,7 @@ def test_worker_timeout_is_killed_reaped_and_does_not_inherit_service_identity(m
     with patch("learning_os.hoj.pdf_extract.subprocess.Popen", return_value=child) as spawn:
         with pytest.raises(ServiceError) as error:
             extract_pdf(pdf_bytes(), now_ms() + 60000)
-        assert error.value.code == "PDF_RESOURCE_LIMIT"
+        assert error.value.code == "PDF_PARSE_TIMEOUT"
         assert "HOJ_RAG_SHARED_KEY" not in spawn.call_args.kwargs["env"]
     child.kill.assert_called_once()
     child.stdin.close.assert_called_once()
@@ -198,11 +198,11 @@ def test_ocr_parent_bounds_and_kills_the_whole_process_group(monkeypatch):
         with patch("learning_os.hoj.pdf_extract.subprocess.Popen", return_value=child) as spawn:
             with pytest.raises(ServiceError) as error:
                 extract_pdf(pdf_bytes(), now_ms() + 110000, ocr=True)
-            assert error.value.code == "PDF_RESOURCE_LIMIT"
+            assert error.value.code == "PDF_PARSE_TIMEOUT"
             assert spawn.call_args.args[0][-1].endswith("pdf_ocr_worker")
             assert spawn.call_args.kwargs["start_new_session"] is True
             assert not {"HOJ_RAG_SHARED_KEY", "OPENAI_API_KEY"} & spawn.call_args.kwargs["env"].keys()
-            assert child.communicate.call_args_list[0].kwargs["timeout"] == 85.0
+            assert 105 <= child.communicate.call_args_list[0].kwargs["timeout"] <= 110
             assert kill.call_count >= 1
 
 
@@ -223,3 +223,35 @@ def test_ocr_receipt_is_strictly_bound_to_mode_and_source():
                 assert error.value.code == "INVALID_PDF_RESULT"
             else:
                 assert extract_pdf(data, now_ms() + 110000, ocr=True) == receipt
+
+
+def test_layout_preserves_bookmarks_and_original_geometry_but_omits_toc_and_running_header():
+    import pymupdf
+
+    with pymupdf.open() as doc:
+        for title, body in [
+            ("Cover", "This is an elementary math book."),
+            ("Table of Contents", "Modular arithmetic .................3\nNumbers .....................4"),
+            ("Modular arithmetic", "x divides y when y is an integer multiple of x. Code: a[i]++;"),
+            ("Numbers", "A prime has exactly two positive divisors."),
+        ]:
+            page = doc.new_page()
+            page.insert_text((44, 19), "Running book header")
+            page.insert_text((44, 75), title)
+            page.insert_text((44, 104), body)
+            if title == "Modular arithmetic":
+                for x in (70, 77, 84, 91):
+                    page.draw_rect((x, 129, x + 2, 135), fill=(0, 0, 0), color=None)
+        doc.set_toc([[1, "Cover", 1], [1, "Modular arithmetic", 3], [1, "Numbers", 4]])
+        original = doc.tobytes()
+    result = extract_pdf(original, now_ms() + 60000)
+    layout = result["layout"]
+    assert layout["outline"] == [
+        {"title": "Modular arithmetic", "page": 3, "level": 1},
+        {"title": "Numbers", "page": 4, "level": 1},
+    ]
+    assert layout["tocPages"] == [2] and result["emptyPages"] == [2]
+    assert layout["visualPages"] == [3]
+    assert "Running book header" not in result["content"]
+    assert "a[i]++;" in result["content"].split(PDF_PAGE_SEPARATOR)[2]
+    assert result["sourceHash"] == hashlib.sha256(original).hexdigest()

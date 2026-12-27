@@ -20,7 +20,8 @@ import sys
 import tempfile
 import time
 
-from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_CHARACTERS, MAX_PDF_PAGES, PDF_PAGE_SEPARATOR
+from learning_os.hoj.pdf_layout import LayoutTextLimit, analyze_pdf
+from learning_os.hoj.pdf_text import MAX_PDF_BYTES, MAX_PDF_CHARACTERS, MAX_PDF_PAGES, PDF_OCR_SECONDS, PDF_PAGE_SEPARATOR
 from learning_os.hoj.pdf_worker import PdfFailure
 
 OCR_PARSER = "pdfium-tesseract-chi_sim-eng-v1"
@@ -46,7 +47,7 @@ def recognize(image, directory: Path, deadline: float) -> str:
     image.save(source, format="PNG")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise PdfFailure("PDF_RESOURCE_LIMIT")
+        raise PdfFailure("PDF_PARSE_TIMEOUT")
     env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP"}}
     env.update(OMP_THREAD_LIMIT="2", OMP_NUM_THREADS="2")
     try:
@@ -59,7 +60,7 @@ def recognize(image, directory: Path, deadline: float) -> str:
     except FileNotFoundError:
         raise PdfFailure("PDF_OCR_UNAVAILABLE") from None
     except subprocess.TimeoutExpired:
-        raise PdfFailure("PDF_RESOURCE_LIMIT") from None
+        raise PdfFailure("PDF_PARSE_TIMEOUT") from None
     if target.stat().st_size > 800000:
         raise PdfFailure("PDF_TOO_MUCH_TEXT")
     try:
@@ -84,7 +85,9 @@ def parse(data: bytes) -> dict:
         if not 1 <= count <= MAX_PDF_PAGES:
             raise PdfFailure("PDF_TOO_MANY_PAGES")
     import pypdfium2 as pdfium
-    end = time.monotonic() + 80.0
+    end = time.monotonic() + PDF_OCR_SECONDS
+    _, _, layout = analyze_pdf(data, count)
+    contents_pages = set(layout["tocPages"])
     pages, empty, total = [], [], 0
     # Closing the PdfDocument also releases the original binary backing store.
     with pdfium.PdfDocument(data) as document, tempfile.TemporaryDirectory(prefix="hoj-ocr-") as temp:
@@ -92,18 +95,20 @@ def parse(data: bytes) -> dict:
             raise PdfFailure("PDF_INVALID")
         for number in range(count):
             if time.monotonic() >= end:
-                raise PdfFailure("PDF_RESOURCE_LIMIT")
-            page = document[number]
-            try:
-                image_size(*page.get_size())  # Check before allocating a bitmap.
-                bitmap = page.render(scale=200 / 72, rev_byteorder=True)
+                raise PdfFailure("PDF_PARSE_TIMEOUT")
+            text = ""
+            if number + 1 not in contents_pages:
+                page = document[number]
                 try:
-                    with bitmap.to_pil() as image:
-                        text = recognize(image, Path(temp), end)
+                    image_size(*page.get_size())  # Check before allocating a bitmap.
+                    bitmap = page.render(scale=200 / 72, rev_byteorder=True)
+                    try:
+                        with bitmap.to_pil() as image:
+                            text = recognize(image, Path(temp), end)
+                    finally:
+                        bitmap.close()
                 finally:
-                    bitmap.close()
-            finally:
-                page.close()
+                    page.close()
             if not text:
                 empty.append(number + 1)
             total += len(text) + (len(PDF_PAGE_SEPARATOR) if pages else 0)
@@ -113,14 +118,14 @@ def parse(data: bytes) -> dict:
     if len(empty) == count:
         raise PdfFailure("PDF_NO_TEXT")
     return {"sourceHash": hashlib.sha256(data).hexdigest(), "pages": count,
-            "content": PDF_PAGE_SEPARATOR.join(pages), "emptyPages": empty, "parser": OCR_PARSER}
+            "content": PDF_PAGE_SEPARATOR.join(pages), "emptyPages": empty, "parser": OCR_PARSER, **({"layout": layout} if any(layout.values()) else {})}
 
 
 def main():
     if sys.platform.startswith("linux"):
         import resource
-        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_CPU, (90, 90))
+        resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024, 1024 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_CPU, (PDF_OCR_SECONDS, PDF_OCR_SECONDS))
         resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     logging.disable(logging.CRITICAL)
@@ -128,6 +133,8 @@ def main():
         data = sys.stdin.buffer.read(MAX_PDF_BYTES + 1)
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             result = parse(data)
+    except LayoutTextLimit:
+        result = {"code": "PDF_TOO_MUCH_TEXT"}
     except PdfFailure as error:
         result = {"code": error.code}
     except ImportError:

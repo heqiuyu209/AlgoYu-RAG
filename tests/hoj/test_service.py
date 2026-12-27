@@ -298,29 +298,31 @@ def test_text_format_keeps_hash_and_yaml_as_literal_text(service):
 
 def test_pdf_accepts_whole_book_unicode_body_while_other_formats_keep_existing_limit(service):
     # Supplementary characters also exercise the former 1 MiB wire cap.
-    d = document(content="🙂" * 270001, format="pdf")
+    from learning_os.hoj.pdf_text import MAX_PDF_CHARACTERS
+    d = document(content="🙂" * 450001, format="pdf")
     assert len(json.dumps(d, ensure_ascii=False).encode()) > 1048576
     result = request(service, "ingest", d)
     assert result.status_code == 200
-    assert result.json()["chunks"] > 200
+    assert result.json()["chunks"] > 400
     escaped = json.dumps(d, ensure_ascii=True).encode()
     assert len(escaped) > 2 * 1024 * 1024
     assert request(service, "ingest", d, raw=escaped).status_code == 200
     for format_ in ("markdown", "text", "video"):
         too_long = document(doc="c" * 32, content="x" * 200001, format=format_)
         assert request(service, "ingest", too_long).status_code == 400
-    too_long_pdf = document(doc="d" * 32, content="x" * 300001, format="pdf")
+    too_long_pdf = document(doc="d" * 32, content="x" * (MAX_PDF_CHARACTERS + 1), format="pdf")
     assert request(service, "ingest", too_long_pdf).status_code == 400
 
 
 def test_long_service_deadline_is_scoped_to_signed_pdf_ingestion(service):
-    future = now_ms() + 500000
+    from learning_os.hoj.pdf_text import MAX_PDF_INGEST_MS
+    future = now_ms() + MAX_PDF_INGEST_MS - 60000
     d = document(content="One physical PDF page.", format="pdf")
     assert request(service, "ingest", d, deadline=future).status_code == 200
     assert request(service, "ingest", document(), deadline=future).status_code == 401
     assert request(service, "retrieve", {"query": "page", "allowedVersions": [ref(d)]}, deadline=future).status_code == 401
     assert request(service, "delete", ref(d), deadline=future).status_code == 401
-    assert request(service, "ingest", d, deadline=now_ms() + 1260000).status_code == 401
+    assert request(service, "ingest", d, deadline=now_ms() + MAX_PDF_INGEST_MS + 60000).status_code == 401
 
 
 def test_hint_vectors_keep_the_adjacent_question_but_citations_keep_original_text(service):
@@ -744,7 +746,8 @@ def test_unknown_identity_keys_or_invalid_contract_are_rejected_without_reflecti
 
 
 def test_body_limit_and_invalid_json_are_bounded(service):
-    assert request(service, "ingest", {}, raw=b"{" * 4194305).status_code == 413
+    from learning_os.hoj.pdf_text import MAX_PDF_INGEST_BYTES
+    assert request(service, "ingest", {}, raw=b"{" * (MAX_PDF_INGEST_BYTES + 1)).status_code == 413
     assert request(service, "retrieve", {}, raw=b"{" * 1048577).status_code == 413
     assert request(service, "ingest", {}, raw=b"not-json-sensitive-input").status_code == 400
     assert service[0].get("/docs").status_code == 404
@@ -832,3 +835,32 @@ def test_invalid_retrieval_mode_fails_before_loading_the_model(monkeypatch):
     monkeypatch.setenv('HOJ_RAG_RETRIEVAL_MODE', 'arbitrary')
     with pytest.raises(ValueError, match='RETRIEVAL_MODE'):
         from_env()
+
+
+def test_signed_ingest_progress_is_scoped_and_released_after_job(service, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from learning_os.hoj.progress import report
+
+    active, finish = Event(), Event()
+    original = type(service[1]).ingest
+
+    def blocked(index, body, deadline):
+        report("EMBEDDING", 3, 8)
+        active.set()
+        assert finish.wait(10)
+        return original(index, body, deadline)
+
+    monkeypatch.setattr(type(service[1]), "ingest", blocked)
+    d = document()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(request, service, "ingest", d)
+        try:
+            assert active.wait(10)
+            assert request(service, "ingest-progress", ref(d)).json() == {"stage": "EMBEDDING", "done": 3, "total": 8}
+            assert request(service, "ingest-progress", {**ref(d), "version": 2}).json()["stage"] == "WAITING"
+        finally:
+            finish.set()
+        assert pending.result(timeout=10).status_code == 200
+    assert request(service, "ingest-progress", ref(d)).json()["stage"] == "WAITING"

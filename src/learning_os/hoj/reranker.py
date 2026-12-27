@@ -82,20 +82,26 @@ class PassageReranker:
         return result
 
     def score(self, query, texts, deadline, inference, *, active=None):
-        # Only request-local state; the caller shares BGE's inference owner.
         if active is None:
             active = [True] * len(texts)
         if len(active) != len(texts) or any(type(value) is not bool for value in active):
             raise ServiceError(503, "INVALID_RERANK_INPUT")
         def tokenize():
-            values = [self.tokenizer(query, text, truncation=False, add_special_tokens=True) for text in texts]
+            values = [
+                self.tokenizer(
+                    query,
+                    text,
+                    truncation="only_second",
+                    max_length=self.token_limit,
+                    add_special_tokens=True,
+                )
+                for text in texts
+            ]
             return None if any(len(value["input_ids"]) > self.token_limit for value in values) else values
 
         values = inference.run(tokenize, deadline, query=True)
         if values is None:
             return None
-        # Tokenize every original pair, including fixed slots: an oversized
-        # pair must still cause the same whole-query fallback as before.
         ordered = sorted((i for i in range(len(values)) if active[i]), key=lambda i: len(values[i]["input_ids"]))
         scores = [0.] * len(values)
         for start in range(0, len(ordered), self.physical_batch_size):

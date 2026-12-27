@@ -60,16 +60,21 @@ class RequestAuth:
             raise ServiceError(401, "INVALID_SERVICE_AUTH")
         end = int(deadline)
         check_deadline(end)
-        if end > now_ms() + 120000:
-            # Only a signed whole-book PDF ingestion may outlive the normal
-            # two-minute service deadline. Other operations retain that bound.
-            from learning_os.hoj.pdf_text import MAX_PDF_INGEST_MS
-            try:
-                payload = json.loads(body) if path == "/internal/v1/ingest" else None
-                long_pdf = isinstance(payload, dict) and payload.get("format") == "pdf"
-            except (ValueError, UnicodeError, RecursionError):
-                long_pdf = False
-            if not long_pdf or end > now_ms() + MAX_PDF_INGEST_MS:
+        skew_ms = 30000
+        if end > now_ms() + 120000 + skew_ms:
+            from learning_os.hoj.pdf_text import MAX_PDF_INGEST_MS, PDF_NATIVE_SECONDS, PDF_OCR_SECONDS
+            limit = 0
+            if path in ("/internal/v1/extract-pdf", "/internal/v1/extract-pdf-ocr") and body.startswith(b"%PDF-"):
+                seconds = PDF_OCR_SECONDS if path.endswith("-ocr") else PDF_NATIVE_SECONDS
+                limit = (seconds + 30) * 1000
+            elif path == "/internal/v1/ingest":
+                try:
+                    payload = json.loads(body)
+                    if isinstance(payload, dict) and payload.get("format") == "pdf":
+                        limit = MAX_PDF_INGEST_MS
+                except (ValueError, UnicodeError, RecursionError):
+                    pass
+            if not limit or end > now_ms() + limit + skew_ms:
                 raise ServiceError(401, "INVALID_DEADLINE")
         try:
             with self.connection() as db:

@@ -117,7 +117,7 @@ def test_physical_batch_changes_do_not_change_active_positions_or_gate(kind, bat
 
     class Tokenizer:
         def __call__(self, query, text, **kwargs):
-            assert gate._active and kwargs == dict(truncation=False, add_special_tokens=True)
+            assert gate._active and kwargs == dict(truncation='only_second', max_length=512, add_special_tokens=True)
             return {'input_ids': list(range(len(text) + 1)), 'attention_mask': [1]*(len(text) + 1)}
 
         def pad(self, values, **kwargs):
@@ -146,7 +146,7 @@ def test_onnx_keeps_inactive_pair_in_whole_pool_context_limit(length):
 
     class Tokenizer:
         def __call__(self, query, text, **kwargs):
-            assert kwargs['truncation'] is False
+            assert kwargs['truncation'] == 'only_second' and kwargs['max_length'] == 512
             return {'input_ids': [1]*(length if text == 'long' else 3)}
 
         def pad(self, values, **kwargs):

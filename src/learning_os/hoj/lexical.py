@@ -96,10 +96,11 @@ def projection(namespace: str, request, chunks) -> list[tuple[str, str]]:
 
 
 def matches(db, namespace, request, rows) -> bool:
+    from learning_os.hoj.pdf_text import MAX_PDF_CHUNKS
     stored = db.execute("SELECT c.chunk_id,c.tokens,d.id,c.content_hash FROM lexical_chunk c "
                         "LEFT JOIN lexical_fts_docsize d ON d.id=c.rowid "
-                        "WHERE c.namespace=? AND c.doc_id=? AND c.version=? LIMIT 401",
-                        (namespace, request.documentId, request.version)).fetchall()
+                        "WHERE c.namespace=? AND c.doc_id=? AND c.version=? LIMIT ?",
+                        (namespace, request.documentId, request.version, MAX_PDF_CHUNKS + 1)).fetchall()
     return (len(stored) == len(rows) and all(row[2] is not None and row[3] == request.contentHash for row in stored)
             and sorted((row[0], row[1]) for row in stored) == sorted(rows))
 
