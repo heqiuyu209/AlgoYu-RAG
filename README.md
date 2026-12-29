@@ -38,7 +38,7 @@
 
 ## 架构设计
 
-`AlgoYu-RAG` 定位为独立、零信任、高内聚低耦合的离线知识检索中台。`learning_os.hoj` 仅通过签名 HTTP 契约向 `heqiuyu-oj` 或其他教学平台提供检索、OCR 与视频转写能力，不共享业务数据库，也不加载个人 `.env` 或大模型密钥；`learning_os.cli` 与 `web/app.py` 作为独立本地知识库入口运行。
+`AlgoYu-RAG` 定位为独立、零信任、高内聚低耦合的离线知识检索中台，与同系规划中台 `AlgoYu-Judge`（Go 评测与沙箱中台）、`AlgoYu-Guard`（Go 实时风控中台）、`AlgoYu-Data`（Python 分层数据中台）共同构成可插拔底座。`learning_os.hoj` 仅通过签名 HTTP 契约向 `heqiuyu-oj`、`CDUTETC_ACM_BOT` 或其他教学平台提供检索、OCR 与视频转写能力，不共享业务数据库，也不加载个人 `.env` 或大模型密钥；`learning_os.cli` 与 `web/app.py` 作为独立本地知识库入口运行。
 
 <p align="center">
   <img src="./img/architecture.svg" width="840" alt="AlgoYu-RAG 独立检索中台与双入口架构图" />

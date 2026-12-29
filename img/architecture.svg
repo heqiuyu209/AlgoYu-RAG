@@ -30,9 +30,9 @@
   <text x="52" y="176" class="bs">与聊天大模型调用</text>
 
   <rect x="38" y="206" width="158" height="72" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5,3"/>
-  <text x="52" y="232" class="bt">其他课程 / 知识平台</text>
-  <text x="52" y="250" class="bs">按相同 /internal/v1/*</text>
-  <text x="52" y="264" class="bs">签名契约直接接入</text>
+  <text x="52" y="232" class="bt">AlgoYu 生态与群 Bot</text>
+  <text x="52" y="250" class="bs">CDUTETC_ACM_BOT</text>
+  <text x="52" y="264" class="bs">及其他教学平台接入</text>
 
   <!-- Middle: Production Service -->
   <rect x="252" y="76" width="322" height="224" rx="12" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.4"/>
