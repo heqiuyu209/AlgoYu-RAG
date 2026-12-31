@@ -22,6 +22,7 @@
   <a href="#核心技术特性">核心特性</a> ·
   <a href="#hoj-内部-http-契约-v1">内部契约</a> ·
   <a href="#评测与性能基准">评测基准</a> ·
+  <a href="#服务器配置与资源基线">配置要求</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#项目结构与开发指南">开发指南</a>
 </p>
@@ -112,6 +113,20 @@ POST
 | Qdrant 向量检索 | `2.71 ms/query` |
 | 端到端检索（不含嵌入编码） | `2.97 ms/query` |
 | 内存占用（`10K` 片） | 约 `0.5 MB` Python 开销 |
+
+---
+
+## 服务器配置与资源基线
+
+以下配置与主站仓库 [heqiuyu-oj 云端部署操作手册](https://github.com/heqiuyu209/heqiuyu-oj/blob/master/HOJ-master/docs/cloud-deploy-runbook.md) 保持同步（基于真实 `2 核 8 GB` 云端运行观测：`hoj-rag` 稳态约 **`827 MiB`**，百页级 PDF 建索引高水位约 **`1.51 GiB`**）。
+
+| 部署模式 | 最低配置 | 推荐配置 | 说明 |
+| --- | --- | --- | --- |
+| 独立运行 `AlgoYu-RAG`（仅检索与 ONNX 重排） | `2 核 4 GB`（配 `2~4 GB Swap`） | `4 核 8 GB` | 单 worker 持有数据目录，仅对内网开放 `:8097` |
+| 与 `heqiuyu-oj` 同机部署（完整学习站） | `2 核 8 GB`（必配 `>= 4 GB Swap`） | `4 核 16 GB` | 8 容器稳态合计约 `2.93 GiB`；大 PDF 建索引与镜像构建建议错峰或离线完成 |
+| 叠加 `faster-whisper-small` 在线视频转写 | `4 核 16 GB` | `8 核 16 GB` | 低配服务器建议在本地转写向量化后导包上云 |
+
+> 若 `heqiuyu-oj` 仅使用 **`2 核 4 GB`** 服务器，请只运行纯 OJ 核心版，不要与本地 `AlgoYu-RAG` 同机部署；如需开启知识检索，可将 `AlgoYu-RAG` 独立部署至另一台节点并配置 `HOJ_RAG_URL` 与共享密钥文件。
 
 ---
 
