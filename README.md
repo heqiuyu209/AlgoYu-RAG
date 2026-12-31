@@ -2,9 +2,9 @@
 
 <h1>AlgoYu-RAG</h1>
 
-<p>面向算法竞赛与课程知识库的本地离线 CPU 检索引擎、多模态解析管线与内部索引服务。</p>
+<p>面向私有教学文档与音视频的离线多模态解析与可验证引用检索引擎（可作为 OJ 可选插件或 Agent 检索工具层）。</p>
 
-<p>作为 <a href="https://github.com/heqiuyu209/heqiuyu-oj">CDUTETC Online Judge (heqiuyu-oj)</a> 的知识检索底座运行，同时提供基于整洁架构的独立本地知识库 CLI。</p>
+<p>可按需接入 <a href="https://github.com/heqiuyu209/heqiuyu-oj">CDUTETC Online Judge (heqiuyu-oj)</a> 作为私有资料解析与溯源插件，同时提供基于整洁架构的独立本地知识库 CLI。</p>
 
 <p>
   <a href="https://github.com/heqiuyu209/AlgoYu-RAG/actions/workflows/ci.yml"><img src="https://github.com/heqiuyu209/AlgoYu-RAG/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -44,6 +44,16 @@
 <p align="center">
   <img src="./img/architecture.svg" width="840" alt="AlgoYu-RAG 独立检索中台与双入口架构图" />
 </p>
+
+### 适用边界（什么时候不需要本项目）
+
+随着长上下文大模型普及，通用算法知识与常规题解已不再适合用传统问答型 RAG 包装：
+
+- **不需要本项目**：若业务仅需解答公开通用知识（如二分、DP、图论模板），直接调用长上下文大模型即可，无需额外维护向量库与本地模型权重。
+- **推荐使用本项目**：当业务需要处理**私有/校内资料、长篇 PDF 与录屏视频**，且要求以下工程能力时：
+  1. **离线多模态解析管线**：PDF 版面提取、隔离进程 OCR 与 `faster-whisper` 抗幻觉时间轴转写；
+  2. **严格权限与并发一致性**：仅在调用方签发的 `allowedVersions` 范围内检索，删除墓碑拦截迟到请求；
+  3. **可验证溯源与按需上下文工具（Context Tool）**：作为 Agent 检索工具返回精确定位的页码、行号或视频时间轴，在资料依据不足时强制拒答，避免整本资料直塞上下文。
 
 ---
 
